@@ -11,7 +11,9 @@ a swing pivot or create a final signal.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral, Real
 from typing import Any, Dict, Optional, Tuple
+import math
 
 import numpy as np
 import pandas as pd
@@ -371,8 +373,43 @@ def analyze_smc(
     error = _validate_frame(df)
     if error:
         return _result("SKIP", error, timeframe=timeframe)
-    if cfg.atr_period < 2 or cfg.pivot_left < 1 or cfg.pivot_right < 1 or cfg.sweep_confirmation_bars < 1:
+
+    integer_params = (
+        cfg.atr_period,
+        cfg.pivot_left,
+        cfg.pivot_right,
+        cfg.sweep_confirmation_bars,
+        cfg.liquidity_lookback,
+    )
+
+    numeric_params = (
+        cfg.equal_level_atr,
+        cfg.displacement_atr,
+    )
+
+    if (
+        any(
+            isinstance(value, bool) or not isinstance(value, Integral)
+            for value in integer_params
+        )
+        or any(value < 1 for value in (
+            cfg.pivot_left,
+            cfg.pivot_right,
+            cfg.sweep_confirmation_bars,
+            cfg.liquidity_lookback,
+        ))
+        or cfg.atr_period < 2
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, Real)
+            or not math.isfinite(value)
+            for value in numeric_params
+        )
+        or cfg.equal_level_atr < 0
+        or cfg.displacement_atr <= 0
+    ):
         return _result("SKIP", "INVALID_CONFIG")
+    
     min_history = max(cfg.atr_period + 2, cfg.pivot_left + cfg.pivot_right + 5)
     if len(df) < min_history:
         return _result("SKIP", "INSUFFICIENT_HISTORY", candles=len(df))
@@ -405,85 +442,102 @@ def analyze_smc(
                 latest_low = (p, float(data.low.iloc[p]))
                 lows.append(latest_low)
 
+        
+        # Expire pending sweeps on every closed candle.
+        _expire_pending_sweeps(
+            pending,
+            i,
+            cfg.sweep_confirmation_bars,
+        )
+
         a = atr.iloc[i]
         if pd.isna(a) or float(a) <= 0 or latest_high is None or latest_low is None:
             continue
+
         row = data.iloc[i]
-        op, hi, lo, close = map(float, (row.open, row.high, row.low, row.close))
-        body = abs(close - op)
-        bull_disp = close > op and body >= cfg.displacement_atr * float(a)
-        bear_disp = close < op and body >= cfg.displacement_atr * float(a)
+
+        # Detect directional displacement.
+        displacement_direction = _is_displacement(
+            row,
+            a,
+            cfg.displacement_atr,
+        )
+
+        # Detect structure breaks using candle close.
+        close = float(row.close)
+
         bull_break = close > latest_high[1]
         bear_break = close < latest_low[1]
 
-        # Expire after exactly N subsequent closed candles.
-        for d in ("CALL", "PUT"):
-            s = pending[d]
-            if s is not None and i - s["index"] > cfg.sweep_confirmation_bars:
-                pending[d] = None
+        structure_break_direction = (
+            "BULLISH" if bull_break
+            else "BEARISH" if bear_break
+            else None
+        )
 
-        bull_sweep = lo < latest_low[1] and close > latest_low[1]
-        bear_sweep = hi > latest_high[1] and close < latest_high[1]
-        if bull_sweep:
-            old = pending["CALL"]
-            same = old is not None and abs(old["level"] - latest_low[1]) <= cfg.equal_level_atr * float(a)
-            pending["CALL"] = {
-                "index": i, "level": latest_low[1],
-                "repeats": old["repeats"] + 1 if same else 1,
-                "displacement": False, "structure_break": False,
-                "displacement_index": None, "break_index": None,
-            }
-        if bear_sweep:
-            old = pending["PUT"]
-            same = old is not None and abs(old["level"] - latest_high[1]) <= cfg.equal_level_atr * float(a)
-            pending["PUT"] = {
-                "index": i, "level": latest_high[1],
-                "repeats": old["repeats"] + 1 if same else 1,
-                "displacement": False, "structure_break": False,
-                "displacement_index": None, "break_index": None,
-            }
+        call_structure_event = (
+            "CHoCH" if structure_trend == "BEARISH" else "BOS"
+        ) if bull_break else None
 
-        call_s = pending["CALL"]
-        put_s = pending["PUT"]
-        if call_s is not None:
-            if bull_disp and not call_s["displacement"]:
-                call_s["displacement"] = True
-                call_s["displacement_index"] = i
-            if bull_break and not call_s["structure_break"]:
-                call_s["structure_break"] = True
-                call_s["break_index"] = i
-                # CHoCH when the prior established structure was bearish; else BOS.
-                bos_type["CALL"] = "CHoCH" if structure_trend == "BEARISH" else "BOS"
-            if call_s["displacement"] and call_s["structure_break"] and i - call_s["index"] <= cfg.sweep_confirmation_bars:
+        put_structure_event = (
+            "CHoCH" if structure_trend == "BULLISH" else "BOS"
+        ) if bear_break else None
+
+        # Detect liquidity sweeps and update pending events.
+        tolerance = cfg.equal_level_atr * float(a)
+
+        if _detect_sweep(row, latest_low[1], "CALL"):
+            _update_pending_sweep(
+                pending,
+                "CALL",
+                i,
+                latest_low[1],
+                cfg.sweep_confirmation_bars,
+                tolerance,
+            )
+
+        if _detect_sweep(row, latest_high[1], "PUT"):
+            _update_pending_sweep(
+                pending,
+                "PUT",
+                i,
+                latest_high[1],
+                cfg.sweep_confirmation_bars,
+                tolerance,
+            )
+
+        # Accumulate confirmation evidence independently for each direction.
+        for direction, structure_event in (
+            ("CALL", call_structure_event),
+            ("PUT", put_structure_event),
+        ):
+            event = pending[direction]
+
+            if event is None:
+                continue
+
+            confirmed = _update_sweep_confirmation(
+                event,
+                i,
+                displacement_direction=displacement_direction,
+                structure_break_direction=structure_break_direction,
+                structure_event=structure_event,
+            )
+
+            if confirmed:
                 confirmed_events.append({
-                    "direction": "CALL", "index": i,
-                    "sweep_index": call_s["index"],
-                    "displacement_index": call_s["displacement_index"],
-                    "break_index": call_s["break_index"],
-                    "structure_event": bos_type["CALL"] or "BOS",
-                    "liquidity_level": call_s["level"],
-                    "sweep_repeats": call_s["repeats"],
+                    "direction": direction,
+                    "index": i,
+                    "sweep_index": event["index"],
+                    "displacement_index": event["displacement_index"],
+                    "break_index": event["break_index"],
+                    "structure_event": event["structure_event"] or "BOS",
+                    "liquidity_level": event["level"],
+                    "sweep_repeats": event["repeats"],
                 })
-                pending["CALL"] = None
-        if put_s is not None:
-            if bear_disp and not put_s["displacement"]:
-                put_s["displacement"] = True
-                put_s["displacement_index"] = i
-            if bear_break and not put_s["structure_break"]:
-                put_s["structure_break"] = True
-                put_s["break_index"] = i
-                bos_type["PUT"] = "CHoCH" if structure_trend == "BULLISH" else "BOS"
-            if put_s["displacement"] and put_s["structure_break"] and i - put_s["index"] <= cfg.sweep_confirmation_bars:
-                confirmed_events.append({
-                    "direction": "PUT", "index": i,
-                    "sweep_index": put_s["index"],
-                    "displacement_index": put_s["displacement_index"],
-                    "break_index": put_s["break_index"],
-                    "structure_event": bos_type["PUT"] or "BOS",
-                    "liquidity_level": put_s["level"],
-                    "sweep_repeats": put_s["repeats"],
-                })
-                pending["PUT"] = None
+
+                pending[direction] = None
+
 
         # Establish a simple directional context from consecutive confirmed pivots.
         if previous_swing_high and latest_high and previous_swing_low and latest_low:
@@ -509,11 +563,18 @@ def analyze_smc(
                     provisional = "CALL"
                 elif hi > latest_high[1] and close < latest_high[1] and close < op and abs(close-op) >= cfg.displacement_atr*float(a) and close < latest_low[1]:
                     provisional = "PUT"
-        features = _build_features(data, atr, last_i, latest_high, latest_low, highs, lows, pending, cfg, provisional_event=None)
+        features = _build_features(
+            data, atr, last_i, latest_high, latest_low,
+            highs, lows, pending, cfg, timeframe,
+            provisional_event=None,
+        )
         features["provisional_direction"] = provisional
         features["is_final"] = False
         return _result(provisional or "SKIP", "PRELIMINARY_ONLY" if provisional else "PRELIMINARY_NOT_CONFIRMED", **features)
-    features = _build_features(data, atr, last_i, latest_high, latest_low, highs, lows, pending, cfg)
+    features = _build_features(
+        data, atr, last_i, latest_high, latest_low,
+        highs, lows, pending, cfg, timeframe,
+    )
     features["is_final"] = True
     # Resolve conflicting same-window signals conservatively.
     latest_events = [e for e in confirmed_events if e["index"] == last_i]
@@ -522,40 +583,118 @@ def analyze_smc(
         return _result("SKIP", "CONFLICTING_CALL_PUT", **features)
     if latest_events:
         event = latest_events[-1]
+
+        direction = event["direction"]
+        displacement_index = event.get("displacement_index")
+
+        if direction in ("CALL", "PUT") and displacement_index is not None:
+            ob_direction = (
+                "BULLISH" if direction == "CALL"
+                else "BEARISH"
+            )
+
+            order_block = _detect_order_block(
+                data,
+                displacement_index,
+                ob_direction,
+            )
+
+            if order_block is not None:
+                order_block["confirmed"] = (
+                    event.get("structure_event") == "BOS"
+                )
+
+            features["order_block"] = order_block
+
         features["confirmed_event"] = event
-        return _result(event["direction"], "SWEEP_DISPLACEMENT_STRUCTURE_BREAK_CONFIRMED", **features)
+
+        return _result(
+            direction,
+            "SWEEP_DISPLACEMENT_STRUCTURE_BREAK_CONFIRMED",
+            **features,
+        )
     return _result("SKIP", "REQUIRED_SMC_SEQUENCE_NOT_CONFIRMED", **features)
 
 
-def _build_features(data, atr, last_i, latest_high, latest_low, highs, lows, pending, cfg, provisional_event=None):
+
+def _build_features(
+    data,
+    atr,
+    last_i,
+    latest_high,
+    latest_low,
+    highs,
+    lows,
+    pending,
+    cfg,
+    timeframe,
+    provisional_event=None,
+):
     last = data.iloc[last_i]
     a = atr.iloc[last_i]
+
     midpoint = None
     zone = None
+
     if latest_high is not None and latest_low is not None:
         midpoint = (latest_high[1] + latest_low[1]) / 2.0
         close = float(last.close)
-        zone = "DISCOUNT" if close < midpoint else "PREMIUM" if close > midpoint else "EQUILIBRIUM"
 
-    tolerance = float(a) * cfg.equal_level_atr if pd.notna(a) else 0.0
+        zone = (
+            "DISCOUNT" if close < midpoint
+            else "PREMIUM" if close > midpoint
+            else "EQUILIBRIUM"
+        )
+
+    tolerance = (
+        float(a) * cfg.equal_level_atr
+        if pd.notna(a) else 0.0
+    )
+
     lookback_start = max(0, last_i - cfg.liquidity_lookback)
-    eqh = _equal_cluster([x for x in highs if x[0] >= lookback_start], latest_high[1], tolerance) if latest_high and tolerance else None
-    eql = _equal_cluster([x for x in lows if x[0] >= lookback_start], latest_low[1], tolerance) if latest_low and tolerance else None
 
-    # FVG is measured on the last three chronological candles; middle candle
-    # must itself meet the displacement threshold using its own ATR.
+    eqh = (
+        _equal_cluster(
+            [x for x in highs if x[0] >= lookback_start],
+            latest_high[1],
+            tolerance,
+        )
+        if latest_high and tolerance else None
+    )
+
+    eql = (
+        _equal_cluster(
+            [x for x in lows if x[0] >= lookback_start],
+            latest_low[1],
+            tolerance,
+        )
+        if latest_low and tolerance else None
+    )
+
+    # Detect FVG using the dedicated helper.
     fvg = None
-    if last_i >= 2 and pd.notna(atr.iloc[last_i-1]):
-        mid = data.iloc[last_i-1]
-        mid_atr = float(atr.iloc[last_i-1])
-        body = abs(float(mid.close) - float(mid.open))
-        if float(mid.close) > float(mid.open) and body >= cfg.displacement_atr * mid_atr and float(last.low) > float(data.high.iloc[last_i-2]):
-            fvg = {"type": "BULLISH", "low": float(data.high.iloc[last_i-2]), "high": float(last.low)}
-        elif float(mid.close) < float(mid.open) and body >= cfg.displacement_atr * mid_atr and float(last.high) < float(data.low.iloc[last_i-2]):
-            fvg = {"type": "BEARISH", "low": float(last.high), "high": float(data.low.iloc[last_i-2])}
+
+    if last_i >= 2:
+        middle_direction = _is_displacement(
+            data.iloc[last_i - 1],
+            atr.iloc[last_i - 1],
+            cfg.displacement_atr,
+        )
+
+        if middle_direction is not None:
+            fvg = _detect_fvg(
+                data,
+                atr,
+                last_i,
+                middle_direction,
+                cfg.displacement_atr,
+            )
+
+    # OB is added only after final event confirmation.
+    order_block = None
 
     return {
-        "timeframe": None,
+        "timeframe": timeframe,
         "candle_timestamp": data.index[last_i].isoformat(),
         "close": float(last.close),
         "atr14": float(a) if pd.notna(a) else None,
@@ -566,7 +705,12 @@ def _build_features(data, atr, last_i, latest_high, latest_low, highs, lows, pen
         "eqh": eqh,
         "eql": eql,
         "fvg": fvg,
-        "order_block": None,  # populated only from the confirmed displacement event in the next integration layer
-        "pending_call_sweep": dict(pending["CALL"]) if pending["CALL"] else None,
-        "pending_put_sweep": dict(pending["PUT"]) if pending["PUT"] else None,
+        "order_block": order_block,
+        "pending_call_sweep": (
+            dict(pending["CALL"]) if pending["CALL"] else None
+        ),
+        "pending_put_sweep": (
+            dict(pending["PUT"]) if pending["PUT"] else None
+        ),
     }
+
