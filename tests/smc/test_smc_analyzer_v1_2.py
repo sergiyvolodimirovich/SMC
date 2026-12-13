@@ -60,7 +60,7 @@ class AnalyzerInputTests(unittest.TestCase):
     def test_invalid_candle_state(self):
         self.assertEqual(analyze_smc(self.frame(), candle_state="LIVE")["reason"], "UNSUPPORTED_CANDLE_STATE")
 
-    
+
     def test_invalid_config(self):
         invalid_configs = [
             SMCConfig(atr_period=1),
@@ -87,7 +87,7 @@ class AnalyzerInputTests(unittest.TestCase):
 
 class SweepStateTests(unittest.TestCase):
 
-    def test_repeated_sweep_preserves_confirmation(self):
+    def test_repeated_sweep_preserves_displacement_but_resets_structure(self):
         pending = {"CALL": None, "PUT": None}
 
         event = _update_pending_sweep(
@@ -113,10 +113,13 @@ class SweepStateTests(unittest.TestCase):
 
         self.assertEqual(repeated["repeats"], 2)
         self.assertEqual(repeated["index"], 12)
+
         self.assertTrue(repeated["displacement"])
-        self.assertTrue(repeated["structure_break"])
         self.assertEqual(repeated["displacement_index"], 11)
-        self.assertEqual(repeated["break_index"], 11)
+
+        self.assertFalse(repeated["structure_break"])
+        self.assertIsNone(repeated["break_index"])
+        self.assertIsNone(repeated["structure_event"])
 
     def test_sweep_expires_after_confirmation_window(self):
         pending = {"CALL": None, "PUT": None}
@@ -267,7 +270,7 @@ class HelperFunctionTests(unittest.TestCase):
         self.assertAlmostEqual(result["high"], 1.1020)
         self.assertEqual(result["index"], 0)
         self.assertFalse(result["confirmed"])
-    
+
     def test_order_block_missing_opposite_candle(self):
         data = pd.DataFrame([
             {"open": 1.1000, "high": 1.1010, "low": 1.0990, "close": 1.1005},
@@ -278,7 +281,7 @@ class HelperFunctionTests(unittest.TestCase):
 
         self.assertIsNone(result)
 
-    
+
 class AnalyzerIntegrationTests(unittest.TestCase):
 
     def test_sweep_displacement_bos_and_order_block_integration(self):
@@ -452,6 +455,163 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         self.assertEqual(ob["index"], 7)
         self.assertFalse(ob["confirmed"])
 
+
+    def test_stale_bos_before_sweep_does_not_confirm_signal(self):
+        index = pd.date_range(
+            "2026-01-01",
+            periods=7,
+            freq="min",
+        )
+
+        df = pd.DataFrame(
+            {
+                "open": [
+                    1.1000,
+                    1.1005,
+                    1.1000,
+                    1.1000,
+                    1.1010,
+                    1.1060,
+                    1.0990,
+                ],
+                "high": [
+                    1.1010,
+                    1.1020,
+                    1.1050,
+                    1.1070,
+                    1.1070,
+                    1.1070,
+                    1.1080,
+                ],
+                "low": [
+                    1.0990,
+                    1.0995,
+                    1.0950,
+                    1.0970,
+                    1.0940,
+                    1.0980,
+                    1.0980,
+                ],
+                "close": [
+                    1.1005,
+                    1.1010,
+                    1.1000,
+                    1.1060,
+                    1.1060,
+                    1.1060,
+                    1.1060,
+                ],
+                "volume": [1, 1, 1, 1, 1, 1, 1],
+            },
+            index=index,
+        )
+
+        config = SMCConfig(
+            atr_period=2,
+            pivot_left=1,
+            pivot_right=1,
+            sweep_confirmation_bars=5,
+        )
+
+        def fake_pivot(data, pivot, now, left, right):
+            if pivot == 2 and now == 3:
+                return True, True
+            return False, False
+
+        def fake_displacement(row, atr_value, threshold=1.0):
+            if row.name == df.index[6]:
+                return "BULLISH"
+            return None
+
+        with patch(
+            "research.smc.smc_analyzer_v1_2._pivot_confirmed",
+            side_effect=fake_pivot,
+        ), patch(
+            "research.smc.smc_analyzer_v1_2._is_displacement",
+            side_effect=fake_displacement,
+        ):
+            result = analyze_smc(df, config=config)
+
+        self.assertEqual(result["direction"], "SKIP")
+
+    def test_repeated_sweep_requires_new_structure_break(self):
+        index = pd.date_range(
+            "2026-01-01",
+            periods=7,
+            freq="min",
+        )
+
+        df = pd.DataFrame(
+            {
+                "open": [
+                    1.1000, 1.1020, 1.1010,
+                    1.1000, 1.1000, 1.1040, 1.1060,
+                ],
+                "high": [
+                    1.1010, 1.1050, 1.1020,
+                    1.1030, 1.1020, 1.1070, 1.1080,
+                ],
+                "low": [
+                    1.0990, 1.0995, 1.0950,
+                    1.0970, 1.0940, 1.1030, 1.1040,
+                ],
+                "close": [
+                    1.1005, 1.1020, 1.1000,
+                    1.1010, 1.1000, 1.1060, 1.1070,
+                ],
+                "volume": [1] * 7,
+            },
+            index=index,
+        )
+
+        config = SMCConfig(
+            atr_period=2,
+            pivot_left=1,
+            pivot_right=1,
+            sweep_confirmation_bars=5,
+        )
+
+        def fake_pivot(data, pivot, now, left, right):
+            if (pivot, now) == (1, 2):
+                return True, False
+            if (pivot, now) == (2, 3):
+                return False, True
+            return False, False
+
+        def fake_sweep(row, level, direction):
+            return (
+                direction == "CALL"
+                and row.name in (df.index[4], df.index[6])
+            )
+
+        def fake_displacement(row, atr_value, threshold=1.0):
+            if row.name == df.index[6]:
+                return "BULLISH"
+            return None
+
+        with patch(
+            "research.smc.smc_analyzer_v1_2._pivot_confirmed",
+            side_effect=fake_pivot,
+        ), patch(
+            "research.smc.smc_analyzer_v1_2._detect_sweep",
+            side_effect=fake_sweep,
+        ), patch(
+            "research.smc.smc_analyzer_v1_2._is_displacement",
+            side_effect=fake_displacement,
+        ):
+            result = analyze_smc(df, config=config)
+
+        self.assertEqual(result["direction"], "SKIP")
+
+        pending = result["features"]["pending_call_sweep"]
+
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["repeats"], 2)
+        self.assertEqual(pending["index"], 6)
+        self.assertTrue(pending["displacement"])
+        self.assertFalse(pending["structure_break"])
+        self.assertIsNone(pending["break_index"])
+        self.assertIsNone(pending["structure_event"])
 
 if __name__ == "__main__":
     unittest.main()

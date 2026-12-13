@@ -224,7 +224,7 @@ def _update_pending_sweep(
     level,
     confirmation_bars=5,
     tolerance=0.0,
-    
+
 ):
     """
     Maintain one pending liquidity-sweep event per direction.
@@ -255,9 +255,12 @@ def _update_pending_sweep(
         same_zone = abs(float(old["level"]) - float(level)) <= tolerance
 
         if same_zone:
-            old["index"] = index
+            old["index"] = int(index)
             old["level"] = float(level)
             old["repeats"] += 1
+            old["structure_break"] = False
+            old["break_index"] = None
+            old["structure_event"] = None
             return old
 
     pending[direction] = {
@@ -409,7 +412,7 @@ def analyze_smc(
         or cfg.displacement_atr <= 0
     ):
         return _result("SKIP", "INVALID_CONFIG")
-    
+
     min_history = max(cfg.atr_period + 2, cfg.pivot_left + cfg.pivot_right + 5)
     if len(df) < min_history:
         return _result("SKIP", "INSUFFICIENT_HISTORY", candles=len(df))
@@ -442,7 +445,7 @@ def analyze_smc(
                 latest_low = (p, float(data.low.iloc[p]))
                 lows.append(latest_low)
 
-        
+
         # Expire pending sweeps on every closed candle.
         _expire_pending_sweeps(
             pending,
@@ -465,9 +468,17 @@ def analyze_smc(
 
         # Detect structure breaks using candle close.
         close = float(row.close)
+        previous_close = float(data.close.iloc[i - 1])
 
-        bull_break = close > latest_high[1]
-        bear_break = close < latest_low[1]
+        bull_break = (
+            previous_close <= latest_high[1]
+            and close > latest_high[1]
+        )
+
+        bear_break = (
+            previous_close >= latest_low[1]
+            and close < latest_low[1]
+        )
 
         structure_break_direction = (
             "BULLISH" if bull_break
