@@ -356,27 +356,8 @@ def _equal_cluster(levels, price: float, tolerance: float):
     }
 
 
-def analyze_smc(
-    df: pd.DataFrame,
-    timeframe: str = "M1",
-    config: Optional[SMCConfig] = None,
-    candle_state: str = "FINAL",
-) -> Dict[str, Any]:
-    """Return CALL, PUT or SKIP.
-
-    `candle_state` is FINAL or PRELIMINARY. PRELIMINARY prevents the last
-    forming candle from confirming pivots or being returned as a final signal.
-    """
-    cfg = config or SMCConfig()
-    state = str(candle_state).upper()
-    if timeframe not in ("M1", "M5"):
-        return _result("SKIP", "UNSUPPORTED_TIMEFRAME", timeframe=timeframe)
-    if state not in ("FINAL", "PRELIMINARY"):
-        return _result("SKIP", "UNSUPPORTED_CANDLE_STATE", candle_state=state)
-    error = _validate_frame(df)
-    if error:
-        return _result("SKIP", error, timeframe=timeframe)
-
+def _validate_config(cfg: SMCConfig) -> bool:
+    """Validate SMC configuration without changing analyzer rules."""
     integer_params = (
         cfg.atr_period,
         cfg.pivot_left,
@@ -411,24 +392,40 @@ def analyze_smc(
         or cfg.equal_level_atr < 0
         or cfg.displacement_atr <= 0
     ):
-        return _result("SKIP", "INVALID_CONFIG")
+        return False
 
-    min_history = max(cfg.atr_period + 2, cfg.pivot_left + cfg.pivot_right + 5)
-    if len(df) < min_history:
-        return _result("SKIP", "INSUFFICIENT_HISTORY", candles=len(df))
+    return True
 
-    data = df.loc[:, REQUIRED_COLUMNS].astype(float).copy()
-    atr = _atr(data, cfg.atr_period)
-    n = len(data)
-    last_i = n - 1
-    closed_end = n if state == "FINAL" else n - 1
 
-    highs, lows = [], []
-    latest_high = latest_low = None
-    pending = {"CALL": None, "PUT": None}
-    confirmed_events = []
-    structure_trend = None
-    previous_swing_high = previous_swing_low = None
+def _new_analysis_state():
+    """Create an independent state for sequential candle processing."""
+    return {
+        "highs": [],
+        "lows": [],
+        "latest_high": None,
+        "latest_low": None,
+        "pending": {"CALL": None, "PUT": None},
+        "confirmed_events": [],
+        "structure_trend": None,
+        "previous_swing_high": None,
+        "previous_swing_low": None,
+    }
+
+
+def _process_closed_candles(data, atr, cfg, closed_end):
+    """Process closed candles sequentially without changing SMC rules."""
+    state = _new_analysis_state()
+    state_snapshots = {}
+
+    highs = state["highs"]
+    lows = state["lows"]
+    latest_high = state["latest_high"]
+    latest_low = state["latest_low"]
+    pending = state["pending"]
+    confirmed_events = state["confirmed_events"]
+    structure_trend = state["structure_trend"]
+    previous_swing_high = state["previous_swing_high"]
+    previous_swing_low = state["previous_swing_low"]
     bos_type = {"CALL": None, "PUT": None}
 
     # Process only candles that are closed in this mode.
@@ -561,6 +558,83 @@ def analyze_smc(
             elif lh and ll:
                 structure_trend = "BEARISH"
 
+        if confirmed_events and confirmed_events[-1]["index"] == i:
+            state_snapshots[i] = {
+                "highs": highs.copy(),
+                "lows": lows.copy(),
+                "latest_high": latest_high,
+                "latest_low": latest_low,
+                "pending": {
+                    key: value.copy() if value is not None else None
+                    for key, value in pending.items()
+                },
+                "confirmed_events": [
+                    event.copy()
+                    for event in confirmed_events
+                    if event["index"] == i
+                ],
+                "structure_trend": structure_trend,
+                "previous_swing_high": previous_swing_high,
+                "previous_swing_low": previous_swing_low,
+            }
+
+    state["latest_high"] = latest_high
+    state["latest_low"] = latest_low
+    state["structure_trend"] = structure_trend
+    state["previous_swing_high"] = previous_swing_high
+    state["previous_swing_low"] = previous_swing_low
+    state["snapshots"] = state_snapshots
+
+    return state
+
+
+def analyze_smc(
+    df: pd.DataFrame,
+    timeframe: str = "M1",
+    config: Optional[SMCConfig] = None,
+    candle_state: str = "FINAL",
+) -> Dict[str, Any]:
+    """Return CALL, PUT or SKIP.
+
+    `candle_state` is FINAL or PRELIMINARY. PRELIMINARY prevents the last
+    forming candle from confirming pivots or being returned as a final signal.
+    """
+    cfg = config or SMCConfig()
+    state = str(candle_state).upper()
+    if timeframe not in ("M1", "M5"):
+        return _result("SKIP", "UNSUPPORTED_TIMEFRAME", timeframe=timeframe)
+    if state not in ("FINAL", "PRELIMINARY"):
+        return _result("SKIP", "UNSUPPORTED_CANDLE_STATE", candle_state=state)
+    error = _validate_frame(df)
+    if error:
+        return _result("SKIP", error, timeframe=timeframe)
+
+    if not _validate_config(cfg):
+        return _result("SKIP", "INVALID_CONFIG")
+
+    min_history = max(cfg.atr_period + 2, cfg.pivot_left + cfg.pivot_right + 5)
+    if len(df) < min_history:
+        return _result("SKIP", "INSUFFICIENT_HISTORY", candles=len(df))
+
+    data = df.loc[:, REQUIRED_COLUMNS].astype(float).copy()
+    atr = _atr(data, cfg.atr_period)
+    n = len(data)
+    last_i = n - 1
+    closed_end = n if state == "FINAL" else n - 1
+
+    analysis_state = _process_closed_candles(
+        data, atr, cfg, closed_end
+    )
+    highs = analysis_state["highs"]
+    lows = analysis_state["lows"]
+    latest_high = analysis_state["latest_high"]
+    latest_low = analysis_state["latest_low"]
+    pending = analysis_state["pending"]
+    confirmed_events = analysis_state["confirmed_events"]
+    structure_trend = analysis_state["structure_trend"]
+    previous_swing_high = analysis_state["previous_swing_high"]
+    previous_swing_low = analysis_state["previous_swing_low"]
+
     # Preliminary may assess the forming candle against already-known structure,
     # but never confirms a signal or pivot.
     if state == "PRELIMINARY":
@@ -626,6 +700,109 @@ def analyze_smc(
         )
     return _result("SKIP", "REQUIRED_SMC_SEQUENCE_NOT_CONFIRMED", **features)
 
+
+
+def analyze_smc_batch(
+    df: pd.DataFrame,
+    timeframe: str = "M1",
+    config: Optional[SMCConfig] = None,
+) -> list:
+    """Analyze a complete FINAL history in one sequential pass.
+
+    Returns a list of (candle_index, result) pairs only for candles
+    with confirmed signals or conflicting CALL/PUT confirmations.
+    Each result matches the structure returned by analyze_smc().
+    """
+    cfg = config or SMCConfig()
+
+    if timeframe not in ("M1", "M5"):
+        return []
+
+    error = _validate_frame(df)
+    if error or not _validate_config(cfg):
+        return []
+
+    min_history = max(
+        cfg.atr_period + 2,
+        cfg.pivot_left + cfg.pivot_right + 5,
+    )
+    if len(df) < min_history:
+        return []
+
+    data = df.loc[:, REQUIRED_COLUMNS].astype(float).copy()
+    atr = _atr(data, cfg.atr_period)
+
+    analysis_state = _process_closed_candles(
+        data, atr, cfg, len(data)
+    )
+
+    results = []
+
+    for candle_index, snapshot in sorted(
+        analysis_state["snapshots"].items()
+    ):
+        prefix_data = data.iloc[:candle_index + 1]
+        prefix_atr = atr.iloc[:candle_index + 1]
+
+        events = snapshot["confirmed_events"]
+        directions = {event["direction"] for event in events}
+
+        features = _build_features(
+            prefix_data,
+            prefix_atr,
+            candle_index,
+            snapshot["latest_high"],
+            snapshot["latest_low"],
+            snapshot["highs"],
+            snapshot["lows"],
+            snapshot["pending"],
+            cfg,
+            timeframe,
+        )
+        features["is_final"] = True
+
+        if len(directions) > 1:
+            result = _result(
+                "SKIP",
+                "CONFLICTING_CALL_PUT",
+                **features,
+            )
+            results.append((candle_index, result))
+            continue
+
+        event = events[-1]
+        direction = event["direction"]
+        displacement_index = event.get("displacement_index")
+
+        if direction in ("CALL", "PUT") and displacement_index is not None:
+            ob_direction = (
+                "BULLISH" if direction == "CALL"
+                else "BEARISH"
+            )
+
+            order_block = _detect_order_block(
+                prefix_data,
+                displacement_index,
+                ob_direction,
+            )
+
+            if order_block is not None:
+                order_block["confirmed"] = (
+                    event.get("structure_event") == "BOS"
+                )
+
+            features["order_block"] = order_block
+
+        features["confirmed_event"] = event
+
+        result = _result(
+            direction,
+            "SWEEP_DISPLACEMENT_STRUCTURE_BREAK_CONFIRMED",
+            **features,
+        )
+        results.append((candle_index, result))
+
+    return results
 
 
 def _build_features(

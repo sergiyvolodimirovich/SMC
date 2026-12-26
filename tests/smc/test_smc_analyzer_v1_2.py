@@ -5,6 +5,7 @@ import pandas as pd
 
 from research.smc.smc_analyzer_v1_2 import (
     analyze_smc,
+    analyze_smc_batch,
     SMCConfig,
     _update_pending_sweep,
     _expire_pending_sweeps,
@@ -359,6 +360,18 @@ class AnalyzerIntegrationTests(unittest.TestCase):
             side_effect=fake_displacement,
         ):
             result = analyze_smc(df, config=config)
+            batch_results = analyze_smc_batch(df, config=config)
+
+            for batch_index, batch_result in batch_results:
+                prefix_result = analyze_smc(
+                    df.iloc[:batch_index + 1],
+                    config=config,
+                )
+                self.assertEqual(batch_result, prefix_result)
+
+        self.assertEqual(len(batch_results), 1)
+        self.assertEqual(batch_results[0][0], 6)
+        self.assertEqual(batch_results[0][1], result)
 
         self.assertEqual(result["direction"], "CALL")
         self.assertEqual(
@@ -442,6 +455,18 @@ class AnalyzerIntegrationTests(unittest.TestCase):
             side_effect=fake_displacement,
         ):
             result = analyze_smc(df, config=config)
+            batch_results = analyze_smc_batch(df, config=config)
+
+            for batch_index, batch_result in batch_results:
+                prefix_result = analyze_smc(
+                    df.iloc[:batch_index + 1],
+                    config=config,
+                )
+                self.assertEqual(batch_result, prefix_result)
+
+        self.assertEqual(len(batch_results), 1)
+        self.assertEqual(batch_results[0][0], 8)
+        self.assertEqual(batch_results[0][1], result)
 
         self.assertEqual(result["direction"], "CALL")
 
@@ -531,8 +556,10 @@ class AnalyzerIntegrationTests(unittest.TestCase):
             side_effect=fake_displacement,
         ):
             result = analyze_smc(df, config=config)
+            batch_results = analyze_smc_batch(df, config=config)
 
         self.assertEqual(result["direction"], "SKIP")
+        self.assertEqual(batch_results, [])
 
     def test_repeated_sweep_requires_new_structure_break(self):
         index = pd.date_range(
@@ -600,8 +627,10 @@ class AnalyzerIntegrationTests(unittest.TestCase):
             side_effect=fake_displacement,
         ):
             result = analyze_smc(df, config=config)
+            batch_results = analyze_smc_batch(df, config=config)
 
         self.assertEqual(result["direction"], "SKIP")
+        self.assertEqual(batch_results, [])
 
         pending = result["features"]["pending_call_sweep"]
 
@@ -615,4 +644,3 @@ class AnalyzerIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
