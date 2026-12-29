@@ -1,4 +1,4 @@
-import unittest
+﻿import unittest
 from unittest.mock import patch
 
 import pandas as pd
@@ -102,7 +102,7 @@ class BacktestSegmentTests(unittest.TestCase):
         self.assertEqual(result[0]["result"], "WIN")
         self.assertEqual(result[0]["status"], "COMPLETED")
 
-    
+
     @patch("research.smc.smc_backtest.analyze_smc_batch")
     def test_m5_entry_and_expiry_timestamps(self, mocked):
         df = self.frame(pd.date_range(
@@ -213,11 +213,8 @@ class BacktestSegmentTests(unittest.TestCase):
 
         result = backtest_segment(df)
 
-        self.assertEqual(result[0]["status"], "SKIPPED")
-        self.assertEqual(
-            result[0]["skip_reason"],
-            "NO_VALID_DIRECTION",
-        )
+        self.assertEqual(result, [])
+
 
     def test_unsupported_timeframe_returns_empty(self):
         df = self.frame(pd.date_range(

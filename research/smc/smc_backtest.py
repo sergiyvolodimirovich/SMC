@@ -95,10 +95,16 @@ def backtest_segment(
         direction = signal.get("direction")
         features = signal.get("features", {})
 
+        # V6 дозволяє тільки CALL або PUT.
+        # Некоректний напрямок не записуємо як сигнал.
+        if direction not in ("CALL", "PUT"):
+            continue
+
         candle_timestamp = df.index[candle_index]
         entry_index = candle_index + 1
-
         signal_timestamp = candle_timestamp + interval
+
+        analysis_data = dict(features)
 
         record = {
             "timeframe": timeframe,
@@ -106,7 +112,6 @@ def backtest_segment(
             "candle_timestamp": candle_timestamp,
             "signal_timestamp": signal_timestamp,
             "direction": direction,
-            "signal_timestamp": signal_timestamp,
             "analysis_price": float(
                 df.iloc[candle_index]["close"]
             ),
@@ -116,21 +121,15 @@ def backtest_segment(
             "expiry_price": None,
             "result": None,
             "status": None,
-            "analysis_data": features,
+            "analysis_data": analysis_data,
         }
 
-        if direction not in ("CALL", "PUT"):
-            record["status"] = "SKIPPED"
-            record["result"] = "SKIPPED"
-            record["skip_reason"] = "NO_VALID_DIRECTION"
-            results.append(record)
-            continue
-
-        
         if entry_index >= len(df):
             record["status"] = "SKIPPED"
-            record["result"] = "SKIPPED"
             record["skip_reason"] = "MISSING_ENTRY_CANDLE"
+            record["analysis_data"]["skip_reason"] = (
+                "MISSING_ENTRY_CANDLE"
+            )
             results.append(record)
             continue
 
@@ -138,8 +137,10 @@ def backtest_segment(
 
         if entry_timestamp - candle_timestamp != interval:
             record["status"] = "SKIPPED"
-            record["result"] = "SKIPPED"
             record["skip_reason"] = "MISSING_ENTRY_CANDLE"
+            record["analysis_data"]["skip_reason"] = (
+                "MISSING_ENTRY_CANDLE"
+            )
             results.append(record)
             continue
 
